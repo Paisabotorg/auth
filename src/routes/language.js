@@ -25,18 +25,27 @@ const LANG_COOKIE_OPTS = {
   maxAge:   config.jwt.refreshTtlDays * 24 * 60 * 60 * 1000,
 }
 
+// Hostnames that ARE language editions (only these get cross-lang rerouting)
+const LANG_SITE_HOSTS = new Set([
+  'paisabot.com',
+  ...Object.values(LANG_SUBDOMAIN).map(s => `${s}.paisabot.com`),
+])
+
 // Resolve where to redirect after lang selection.
-// If returnUrl is a different-lang site from chosen lang, redirect to the
-// chosen lang's home (Phase 5 will make this story-aware).
+// Language-edition sites reroute to the chosen lang's edition; every other
+// property (markets, analyse, …) returns the user exactly where they were —
+// losing your place on a non-news site was the old behaviour's bug.
 function resolveRedirect(returnUrl, lang) {
   const chosenOrigin = langToOrigin(lang)
   if (!returnUrl || !isSafeReturn(returnUrl)) return chosenOrigin || config.defaultRedirect
 
   try {
     const url = new URL(returnUrl)
-    // If the origin already matches the chosen lang's origin, go straight back
+    // Non-language property (markets, analyse, api…) — go straight back.
+    if (!LANG_SITE_HOSTS.has(url.hostname)) return returnUrl
+    // Already on the chosen lang's edition — go straight back.
     if (chosenOrigin && url.origin === chosenOrigin) return returnUrl
-    // Different-lang site — send to chosen lang's home for now
+    // Different-lang edition — send to the chosen lang's home.
     return chosenOrigin || config.defaultRedirect
   } catch {
     return chosenOrigin || config.defaultRedirect

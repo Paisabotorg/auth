@@ -21,6 +21,11 @@
     try { return new Date(iso).toLocaleString(); } catch (e) { return iso; }
   }
 
+  var LANG_NAMES = {
+    en: 'English', hi: 'हिन्दी', bn: 'বাংলা', mr: 'मराठी', te: 'తెలుగు',
+    ta: 'தமிழ்', gu: 'ગુજરાતી', kn: 'ಕನ್ನಡ', ml: 'മലയാളം', or: 'ଓଡ଼ିଆ',
+  };
+
   function deviceLabel(ua) {
     if (!ua) return 'Unknown device';
     if (/iPhone|iPad/.test(ua)) return 'iOS · ' + (/Safari/.test(ua) ? 'Safari' : 'app');
@@ -67,6 +72,14 @@
             '<div class="pb-acc-name">' + esc(me.name || 'Reader') + '</div>' +
             '<div class="pb-acc-muted">' + esc(me.email || (me.role === 'guest' ? 'Guest account' : '')) + '</div>' +
           '</div>' +
+        '</div>' +
+      '</div>' +
+
+      '<div class="pb-acc-card">' +
+        '<h3>Language</h3>' +
+        '<div class="pb-acc-lang-row">' +
+          '<span class="pb-acc-muted">' + esc(LANG_NAMES[me.lang] || 'Not set') + '</span>' +
+          '<a class="pb-acc-btn pb-acc-ghost" href="' + esc(SVC) + '/language?return=' + encodeURIComponent(window.location.href) + '">Change</a>' +
         '</div>' +
       '</div>' +
 

@@ -2,7 +2,8 @@ import { Router }     from 'express'
 import { randomBytes } from 'crypto'
 import config, { isSafeReturn, langToOrigin } from '../config.js'
 import { generatePkce, getAuthUrl, exchangeCode, getUserInfo } from '../lib/google.js'
-import { signSessionToken, hashToken } from '../lib/jwt.js'
+import { signSessionToken, verifySessionToken, hashToken } from '../lib/jwt.js'
+import { renderLoginPage } from './loginPage.js'
 import { query } from '../lib/db.js'
 import { checkRateLimit } from '../lib/redis.js'
 import { sendAlert } from '../lib/alerts.js'
@@ -84,9 +85,126 @@ function buildSessionToken(user) {
   })
 }
 
-// ── GET /login ────────────────────────────────────────────────────────────────
+// ── Refresh-token redemption (shared by POST /refresh and GET /login) ─────────
+// Rotates a valid pb_refresh into a fresh session + refresh pair and sets the
+// cookies. Returns the full user row, or null when the token is missing,
+// unknown, expired, or revoked (reuse detection revokes the whole chain).
 
-router.get('/login', async (req, res) => {
+async function redeemRefreshToken(req, res) {
+  const raw = req.cookies?.pb_refresh
+  if (!raw) return null
+
+  const hash = hashToken(raw)
+  const ip = req.ip
+  const ua = req.headers['user-agent']
+
+  const { rows } = await query(
+    `SELECT s.id, s.user_id, s.rotated_from, s.revoked_at, s.expires_at,
+            u.email, u.name, u.picture_url, u.lang, u.role, u.cross_lang_routing
+     FROM sessions s JOIN users u ON u.id = s.user_id
+     WHERE s.refresh_token_hash = $1`,
+    [hash]
+  )
+
+  if (!rows.length) {
+    clearAllCookies(res)
+    return null
+  }
+  const session = rows[0]
+
+  if (session.revoked_at) {
+    const { rowCount } = await query(
+      'UPDATE sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL',
+      [session.user_id]
+    )
+    console.warn(`[auth] refresh token reuse detected for user ${session.user_id} from ${ip}`)
+    sendAlert(
+      `⚠️ *Refresh token reuse detected*\n` +
+      `User: \`${session.user_id}\`\n` +
+      `IP: \`${ip}\`\n` +
+      `Email: ${session.email || 'guest'}\n` +
+      `Revoked ${rowCount} active session(s) for this user.`,
+      { dedupeKey: `reuse:${session.user_id}`, dedupeTtl: 600 }
+    )
+    clearAllCookies(res)
+    return null
+  }
+
+  if (new Date(session.expires_at) < new Date()) {
+    clearAllCookies(res)
+    return null
+  }
+
+  // Rotate: revoke old token, issue new one
+  const newRaw  = randomBytes(48).toString('base64url')
+  const newHash = hashToken(newRaw)
+  const ttlDays = session.role === 'guest' ? config.jwt.guestRefreshTtlDays : config.jwt.refreshTtlDays
+  const expires = new Date(Date.now() + ttlDays * 24 * 60 * 60 * 1000)
+
+  await query(`UPDATE sessions SET revoked_at = NOW() WHERE id = $1`, [session.id])
+  await query(
+    `INSERT INTO sessions (user_id, refresh_token_hash, user_agent, ip, expires_at, rotated_from)
+     VALUES ($1, $2, $3, $4, $5, $6)`,
+    [session.user_id, newHash, ua?.slice(0, 255), ip, expires, session.id]
+  )
+
+  const fullUser = {
+    id: session.user_id, email: session.email, name: session.name,
+    picture_url: session.picture_url, lang: session.lang, role: session.role,
+    cross_lang_routing: session.cross_lang_routing,
+  }
+  const sessionToken = session.role === 'guest'
+    ? signSessionToken({ sub: fullUser.id, role: 'guest', lang: fullUser.lang })
+    : buildSessionToken(fullUser)
+  setSessionCookies(res, sessionToken, newRaw, fullUser.lang)
+  return fullUser
+}
+
+// ── GET /login ────────────────────────────────────────────────────────────────
+// 1. Valid pb_session?               → straight back (nothing to do)
+// 2. Valid pb_refresh?               → silent re-auth, straight back
+// 3. Otherwise                       → branded sign-in page (Google / guest)
+// Google itself is only involved via /login/google — never automatically.
+
+router.get('/login', async (req, res, next) => {
+  try {
+    const ip = req.ip
+    const ok = await checkRateLimit(`rl:login:${ip}`, 40, 300)
+    if (!ok) return res.status(429).json({ error: 'Too many requests' })
+
+    res.set('Cache-Control', 'private, no-store')
+    const returnUrl = isSafeReturn(req.query.return) ? req.query.return : config.defaultRedirect
+
+    // 1. Already signed in (e.g. stale link to /login, or a site that lost a
+    //    race with cookie propagation) — never re-prompt.
+    const existing = verifySessionToken(req.cookies?.pb_session)
+    if (existing) {
+      if (!existing.lang) return res.redirect(`/language?return=${encodeURIComponent(returnUrl)}`)
+      return res.redirect(returnUrl)
+    }
+
+    // 2. Known device — silent re-auth from the refresh token. This is what
+    //    keeps one login working across every *.paisabot.com property even
+    //    though the session JWT itself is short-lived.
+    const user = await redeemRefreshToken(req, res)
+    if (user) {
+      if (!user.lang) return res.redirect(`/language?return=${encodeURIComponent(returnUrl)}`)
+      return res.redirect(returnUrl)
+    }
+
+    // 3. Truly anonymous — offer the choice (Google or guest).
+    res.setHeader('Content-Type', 'text/html; charset=utf-8')
+    res.send(renderLoginPage({ returnUrl }))
+  } catch (err) {
+    next(err)
+  }
+})
+
+// ── GET /login/google ─────────────────────────────────────────────────────────
+// Kicks off the Google OAuth dance. ?switch=1 forces the account chooser
+// (linked from the sign-in page as "use another account").
+
+router.get('/login/google', async (req, res) => {
   const ip = req.ip
   const ok = await checkRateLimit(`rl:login:${ip}`, 20, 300)
   if (!ok) return res.status(429).json({ error: 'Too many requests' })
@@ -96,7 +214,7 @@ router.get('/login', async (req, res) => {
   const state = randomBytes(16).toString('hex')
   stateStore.set(state, { return: returnUrl, verifier, expires: Date.now() + 10 * 60 * 1000 })
 
-  res.redirect(getAuthUrl(state, challenge))
+  res.redirect(getAuthUrl(state, challenge, { selectAccount: req.query.switch === '1' }))
 })
 
 // ── GET /callback/google ──────────────────────────────────────────────────────
@@ -179,80 +297,14 @@ router.get('/callback/google', async (req, res, next) => {
 
 router.post('/refresh', async (req, res, next) => {
   try {
-    const raw = req.cookies?.pb_refresh
-    if (!raw) return res.status(401).json({ error: 'No refresh token' })
+    if (!req.cookies?.pb_refresh) return res.status(401).json({ error: 'No refresh token' })
 
     const ip = req.ip
     const ok = await checkRateLimit(`rl:refresh:${ip}`, 30, 300)
     if (!ok) return res.status(429).json({ error: 'Too many requests' })
 
-    const hash = hashToken(raw)
-
-    const { rows } = await query(
-      `SELECT s.id, s.user_id, s.rotated_from, s.revoked_at, s.expires_at,
-              u.email, u.name, u.picture_url, u.lang, u.role, u.cross_lang_routing
-       FROM sessions s JOIN users u ON u.id = s.user_id
-       WHERE s.refresh_token_hash = $1`,
-      [hash]
-    )
-
-    if (!rows.length) {
-      clearAllCookies(res)
-      return res.status(401).json({ error: 'Unknown session' })
-    }
-
-    const session = rows[0]
-
-    // Reuse detection: token already used (rotated_from chain leads here but
-    // the token itself should no longer exist). If the session is revoked OR
-    // its chain was compromised, revoke the whole user's sessions.
-    if (session.revoked_at) {
-      const { rowCount } = await query(
-        'UPDATE sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL',
-        [session.user_id]
-      )
-      console.warn(`[auth] refresh token reuse detected for user ${session.user_id} from ${ip}`)
-      // Whole chain revoked → alert ops. Dedupe per user so one stolen token
-      // replayed repeatedly produces a single alert per 10 min.
-      sendAlert(
-        `⚠️ *Refresh token reuse detected*\n` +
-        `User: \`${session.user_id}\`\n` +
-        `IP: \`${ip}\`\n` +
-        `Email: ${session.email || 'guest'}\n` +
-        `Revoked ${rowCount} active session(s) for this user.`,
-        { dedupeKey: `reuse:${session.user_id}`, dedupeTtl: 600 }
-      )
-      clearAllCookies(res)
-      return res.status(401).json({ error: 'Session revoked' })
-    }
-
-    if (new Date(session.expires_at) < new Date()) {
-      clearAllCookies(res)
-      return res.status(401).json({ error: 'Session expired' })
-    }
-
-    // Rotate: revoke old token, issue new one
-    const newRaw  = randomBytes(48).toString('base64url')
-    const newHash = hashToken(newRaw)
-    const expires = new Date(Date.now() + config.jwt.refreshTtlDays * 24 * 60 * 60 * 1000)
-    const ua = req.headers['user-agent']
-
-    await query(
-      `UPDATE sessions SET revoked_at = NOW() WHERE id = $1`,
-      [session.id]
-    )
-    await query(
-      `INSERT INTO sessions (user_id, refresh_token_hash, user_agent, ip, expires_at, rotated_from)
-       VALUES ($1, $2, $3, $4, $5, $6)`,
-      [session.user_id, newHash, ua?.slice(0, 255), ip, expires, session.id]
-    )
-
-    const fullUser = {
-      id: session.user_id, email: session.email, name: session.name,
-      picture_url: session.picture_url, lang: session.lang, role: session.role,
-    }
-    const sessionToken = buildSessionToken(fullUser)
-    setSessionCookies(res, sessionToken, newRaw, fullUser.lang)
+    const user = await redeemRefreshToken(req, res)
+    if (!user) return res.status(401).json({ error: 'Invalid session' })
     res.json({ ok: true })
   } catch (err) {
     next(err)

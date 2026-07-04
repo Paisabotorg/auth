@@ -28,7 +28,8 @@ app.use(helmet({
     directives: {
       defaultSrc: ["'self'"],
       scriptSrc:  ["'self'", (req, res) => `'nonce-${res.locals.cspNonce}'`],
-      styleSrc:   ["'self'", "'unsafe-inline'"],
+      styleSrc:   ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
+      fontSrc:    ["'self'", 'https://fonts.gstatic.com'],
       imgSrc:     ["'self'", 'data:', 'https://lh3.googleusercontent.com'],
       connectSrc: ["'self'"],
       // POST /language redirects to the chosen-lang site, so form-action must
@@ -87,6 +88,17 @@ const authLimiter = rateLimit({
 app.use(express.json())
 app.use(express.urlencoded({ extended: false }))
 app.use(cookieParser())
+
+// Legacy aliases: old theme builds (and CDN-cached pages, up to 7 days) link
+// to /auth/google and /auth/logout. Redirect instead of 404 ("Cannot GET").
+app.get('/auth/google', (req, res) => {
+  const qs = req.originalUrl.includes('?') ? req.originalUrl.slice(req.originalUrl.indexOf('?')) : ''
+  res.redirect(302, `/login${qs}`)
+})
+app.all('/auth/logout', (req, res) => {
+  const qs = req.originalUrl.includes('?') ? req.originalUrl.slice(req.originalUrl.indexOf('?')) : ''
+  res.redirect(307, `/logout${qs}`)
+})
 
 app.use('/login',         authLimiter)
 app.use('/callback',      authLimiter)
