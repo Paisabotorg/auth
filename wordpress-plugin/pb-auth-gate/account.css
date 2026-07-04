@@ -39,6 +39,8 @@
 .pb-acc-avatar  { width: 52px; height: 52px; border-radius: 50%; object-fit: cover; }
 .pb-acc-name    { font-size: 17px; font-weight: 800; }
 
+.pb-acc-lang-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+
 .pb-acc-sessions { list-style: none; margin: 0 0 14px; padding: 0; }
 .pb-acc-session {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;

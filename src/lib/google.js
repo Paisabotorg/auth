@@ -11,18 +11,20 @@ export function generatePkce() {
   return { verifier, challenge }
 }
 
-export function getAuthUrl(state, challenge) {
+export function getAuthUrl(state, challenge, { selectAccount = false } = {}) {
   const params = new URLSearchParams({
     client_id:             config.google.clientId,
     redirect_uri:          config.google.redirectUri,
     response_type:         'code',
     scope:                 'openid email profile',
     access_type:           'offline',
-    prompt:                'select_account',
     state,
     code_challenge:        challenge,
     code_challenge_method: 'S256',
   })
+  // Only force the account chooser when the user explicitly asks to switch —
+  // with it always on, every re-auth interrupts with a Google picker.
+  if (selectAccount) params.set('prompt', 'select_account')
   return `${GOOGLE_AUTH_URL}?${params}`
 }
 

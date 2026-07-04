@@ -115,6 +115,14 @@ function pb_login_url(): string {
     return PB_AUTH_SERVICE . '/login?return=' . rawurlencode($here);
 }
 
+// Deep link that starts Google OAuth immediately — used by the interstitial's
+// "Continue with Google" button (the gate itself already offers the guest
+// choice, so bouncing through the /login chooser would be a double prompt).
+function pb_google_url(): string {
+    $here = (is_ssl() ? 'https' : 'http') . '://' . $_SERVER['HTTP_HOST'] . $_SERVER['REQUEST_URI'];
+    return PB_AUTH_SERVICE . '/login/google?return=' . rawurlencode($here);
+}
+
 function pb_guest_url(): string {
     $here = (is_ssl() ? 'https' : 'http') . '://' . $_SERVER['HTTP_HOST'] . $_SERVER['REQUEST_URI'];
     return PB_AUTH_SERVICE . '/guest?return=' . rawurlencode($here);
@@ -188,7 +196,7 @@ add_shortcode('pb_account', function () {
     wp_enqueue_script('pb-account', $uri . 'account.js', [], '1.0.0', true);
     wp_localize_script('pb-account', 'PB_ACCOUNT', [
         'authService' => PB_AUTH_SERVICE,
-        'loginUrl'    => pb_login_url(),
+        'loginUrl'    => pb_google_url(),   // button reads "Continue with Google"
         'logoutUrl'   => pb_logout_url(),
     ]);
     return '<div id="pb-account-root" class="pb-account">Loading your account…</div>';
@@ -398,7 +406,7 @@ add_action('wp_footer', function () {
     // Gate HTML always present; gate.js decides whether to show it based on
     // localStorage read count and pb_session cookie — works on cached pages.
 
-    $login_url = esc_url(pb_login_url());
+    $login_url = esc_url(pb_google_url());
     $guest_url = esc_url(pb_guest_url());
     $privacy   = esc_url(PB_PRIVACY_URL);
     $terms     = esc_url(PB_TERMS_URL);
