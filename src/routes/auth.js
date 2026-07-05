@@ -169,7 +169,10 @@ async function redeemRefreshToken(req, res) {
 router.get('/login', async (req, res, next) => {
   try {
     const ip = req.ip
-    const ok = await checkRateLimit(`rl:login:${ip}`, 40, 300)
+    // Page render (not a sensitive action). Its own generous key so an SPA that
+    // bounces here on 401 a few times per load can't lock the user out of the
+    // sign-in page. Sensitive steps (google-init, callback) keep tighter keys.
+    const ok = await checkRateLimit(`rl:login-page:${ip}`, 200, 300)
     if (!ok) return res.status(429).json({ error: 'Too many requests' })
 
     res.set('Cache-Control', 'private, no-store')
@@ -206,7 +209,7 @@ router.get('/login', async (req, res, next) => {
 
 router.get('/login/google', async (req, res) => {
   const ip = req.ip
-  const ok = await checkRateLimit(`rl:login:${ip}`, 20, 300)
+  const ok = await checkRateLimit(`rl:login-google:${ip}`, 30, 300)
   if (!ok) return res.status(429).json({ error: 'Too many requests' })
 
   const returnUrl = isSafeReturn(req.query.return) ? req.query.return : config.defaultRedirect
