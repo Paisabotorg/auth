@@ -1,7 +1,15 @@
 // Branded sign-in chooser rendered by GET /login for truly anonymous visitors.
 // Pure HTML + CSS (no script) so it needs nothing from the CSP beyond styles.
 
-export function renderLoginPage({ returnUrl = '' } = {}) {
+const NOTICES = {
+  signin_failed: 'Google sign-in did not complete. Please try again.',
+  invalid_state: 'That sign-in link expired. Please try again.',
+  access_denied: 'Google sign-in was cancelled.',
+  no_email:      'Your Google account did not share an email address, so we could not sign you in.',
+}
+
+export function renderLoginPage({ returnUrl = '', notice = '' } = {}) {
+  const noticeText = NOTICES[notice] || ''
   const ret = encodeURIComponent(returnUrl)
   const googleHref = `/login/google?return=${ret}`
   const switchHref = `/login/google?switch=1&return=${ret}`
@@ -85,6 +93,7 @@ footer{padding:18px;text-align:center;font-size:11px;color:var(--fg-muted)}
 <main>
   <div class="card">
     <span class="kicker"><span class="dot"></span><span>Members &amp; guests welcome</span></span>
+    ${noticeText ? `<p role="alert" style="margin:0 0 14px;padding:10px 12px;border-radius:8px;background:#FDECEA;color:#8A1C12;font-size:14px">${noticeText}</p>` : ''}
     <h1>Your markets, <em>your briefing.</em></h1>
     <p class="deck">Sign in once and stay signed in across every Paisabot property — news, markets and stock analysis.</p>
 
