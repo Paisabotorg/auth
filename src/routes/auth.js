@@ -180,8 +180,13 @@ router.get('/login', async (req, res, next) => {
 
     // 1. Already signed in (e.g. stale link to /login, or a site that lost a
     //    race with cookie propagation) — never re-prompt.
-    const existing = verifySessionToken(req.cookies?.pb_session)
-    if (existing) {
+    const notice = typeof req.query.error === 'string' ? req.query.error : ''
+    // A guest (or a failed attempt being retried) must still be able to choose
+    // Google: only a real signed-in user is sent straight back. Before this, a
+    // visitor who had once clicked "Continue as guest" was bounced back to the
+    // site on every "Sign in" click and could never reach Google (5 Dec 2026).
+    const existing = notice ? null : verifySessionToken(req.cookies?.pb_session)
+    if (existing && existing.role !== 'guest') {
       if (!existing.lang) return res.redirect(`/language?return=${encodeURIComponent(returnUrl)}`)
       return res.redirect(returnUrl)
     }
@@ -189,15 +194,17 @@ router.get('/login', async (req, res, next) => {
     // 2. Known device — silent re-auth from the refresh token. This is what
     //    keeps one login working across every *.paisabot.com property even
     //    though the session JWT itself is short-lived.
-    const user = await redeemRefreshToken(req, res)
-    if (user) {
-      if (!user.lang) return res.redirect(`/language?return=${encodeURIComponent(returnUrl)}`)
-      return res.redirect(returnUrl)
+    if (!existing && !notice) {
+      const user = await redeemRefreshToken(req, res)
+      if (user && user.role !== 'guest') {
+        if (!user.lang) return res.redirect(`/language?return=${encodeURIComponent(returnUrl)}`)
+        return res.redirect(returnUrl)
+      }
     }
 
-    // 3. Truly anonymous — offer the choice (Google or guest).
+    // 3. Anonymous or guest — offer the choice (Google or guest).
     res.setHeader('Content-Type', 'text/html; charset=utf-8')
-    res.send(renderLoginPage({ returnUrl }))
+    res.send(renderLoginPage({ returnUrl, notice }))
   } catch (err) {
     next(err)
   }
@@ -231,18 +238,18 @@ router.get('/callback/google', async (req, res, next) => {
     const ok = await checkRateLimit(`rl:callback:${ip}`, 20, 300)
     if (!ok) return res.status(429).json({ error: 'Too many requests' })
 
-    if (error) return res.redirect(`${config.defaultRedirect}?auth_error=${encodeURIComponent(error)}`)
+    if (error) return res.redirect(`/login?error=${encodeURIComponent(error === 'access_denied' ? 'access_denied' : 'signin_failed')}`)
     if (!code || !state) return res.status(400).json({ error: 'Missing code or state' })
 
     const stateData = stateStore.get(state)
-    if (!stateData) return res.redirect(`${config.defaultRedirect}?auth_error=invalid_state`)
+    if (!stateData) return res.redirect('/login?error=invalid_state')
     stateStore.delete(state)
 
     const returnUrl = isSafeReturn(stateData.return) ? stateData.return : config.defaultRedirect
 
     const tokens  = await exchangeCode(code, stateData.verifier)
     const profile = await getUserInfo(tokens.access_token)
-    if (!profile.email) return res.redirect(`${config.defaultRedirect}?auth_error=no_email`)
+    if (!profile.email) return res.redirect(`/login?error=no_email&return=${encodeURIComponent(returnUrl)}`)
 
     // Upsert user: find by Google sub (most common path) then by email, else create.
     let userId
@@ -291,7 +298,9 @@ router.get('/callback/google', async (req, res, next) => {
     }
     res.redirect(returnUrl)
   } catch (err) {
-    next(err)
+    // Log the real cause, show the visitor a retry instead of a bare 500.
+    console.error('[callback/google] sign-in failed:', err?.message || err)
+    res.redirect('/login?error=signin_failed')
   }
 })
 

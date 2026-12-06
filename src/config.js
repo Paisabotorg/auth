@@ -84,7 +84,7 @@ export default {
     kid: process.env.PB_AUTH_KID || 'pb-auth-v1',
     issuer: 'https://auth.paisabot.com',
     sessionTtlSeconds: 60 * 60,           // 1 hour
-    refreshTtlDays:    60,
+    refreshTtlDays:    365,                // sliding: every refresh renews it, so an active reader stays signed in
     guestRefreshTtlDays: 7,
   },
 
