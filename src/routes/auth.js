@@ -181,12 +181,15 @@ router.get('/login', async (req, res, next) => {
     // 1. Already signed in (e.g. stale link to /login, or a site that lost a
     //    race with cookie propagation) — never re-prompt.
     const notice = typeof req.query.error === 'string' ? req.query.error : ''
-    // A guest (or a failed attempt being retried) must still be able to choose
-    // Google: only a real signed-in user is sent straight back. Before this, a
-    // visitor who had once clicked "Continue as guest" was bounced back to the
-    // site on every "Sign in" click and could never reach Google (5 Dec 2026).
+    // ?prompt=1 = the reader clicked "Sign in": a guest must then see the
+    // chooser (to reach Google). Without it (a site's auth gate sending an
+    // expired visitor here), guests are renewed silently like members — before
+    // 6 Dec a returning guest had to click "Continue as guest" every hour.
+    const wantsChooser = req.query.prompt === '1' || !!notice
+    const keep = u => u && (u.role !== 'guest' || !wantsChooser)
+
     const existing = notice ? null : verifySessionToken(req.cookies?.pb_session)
-    if (existing && existing.role !== 'guest') {
+    if (keep(existing)) {
       if (!existing.lang) return res.redirect(`/language?return=${encodeURIComponent(returnUrl)}`)
       return res.redirect(returnUrl)
     }
@@ -196,7 +199,7 @@ router.get('/login', async (req, res, next) => {
     //    though the session JWT itself is short-lived.
     if (!existing && !notice) {
       const user = await redeemRefreshToken(req, res)
-      if (user && user.role !== 'guest') {
+      if (keep(user)) {
         if (!user.lang) return res.redirect(`/language?return=${encodeURIComponent(returnUrl)}`)
         return res.redirect(returnUrl)
       }
