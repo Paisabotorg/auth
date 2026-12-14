@@ -85,7 +85,7 @@ export default {
     issuer: 'https://auth.paisabot.com',
     sessionTtlSeconds: 60 * 60,           // 1 hour
     refreshTtlDays:    365,                // sliding: every refresh renews it, so an active reader stays signed in
-    guestRefreshTtlDays: 7,
+    guestRefreshTtlDays: 365,            // guests stay recognised for a year too (one sign-in, ~1 year)
   },
 
   google: {

@@ -110,11 +110,16 @@ router.delete('/', requireAuth, async (req, res, next) => {
 
 // ── GET /me/check — fast unauthenticated cookie check (no DB hit) ─────────────
 
+// Used by the WP gate on every article view. `refreshable` tells the caller a
+// refresh token is present (it is HttpOnly, so page JS cannot see it), so
+// anonymous readers never spend the /refresh rate limit.
 router.get('/check', (req, res) => {
+  res.set('Cache-Control', 'private, no-store')
+  const refreshable = !!req.cookies?.pb_refresh
   const token = req.cookies?.pb_session
-  if (!token) return res.json({ authenticated: false })
+  if (!token) return res.json({ authenticated: false, refreshable })
   const payload = verifySessionToken(token)
-  if (!payload) return res.json({ authenticated: false })
+  if (!payload) return res.json({ authenticated: false, refreshable })
   res.json({ authenticated: true, sub: payload.sub, role: payload.role, lang: payload.lang })
 })
 

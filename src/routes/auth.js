@@ -1,6 +1,6 @@
 import { Router }     from 'express'
 import { randomBytes } from 'crypto'
-import config, { isSafeReturn, langToOrigin } from '../config.js'
+import config, { isSafeReturn, LANG_SUBDOMAIN } from '../config.js'
 import { generatePkce, getAuthUrl, exchangeCode, getUserInfo } from '../lib/google.js'
 import { signSessionToken, verifySessionToken, hashToken } from '../lib/jwt.js'
 import { renderLoginPage } from './loginPage.js'
@@ -73,6 +73,36 @@ async function createSession(userId, ua, ip, ttlDays) {
   return raw
 }
 
+// Session JWT for any role. Guests carry no profile fields.
+export function tokenFor(user) {
+  return user.role === 'guest'
+    ? signSessionToken({ sub: user.id, role: 'guest', lang: user.lang })
+    : buildSessionToken(user)
+}
+
+const VALID_LANGS = new Set(Object.keys(LANG_SUBDOMAIN))
+
+// The device already told us its language (pb_lang cookie, set the first time
+// any account on this device picked one, kept a year). Adopt it for an account
+// that has none instead of showing the picker again: before 15 Dec every new
+// guest (and every Google sign-in on a new account) was sent back through the
+// language page even though the reader had already chosen.
+export async function adoptDeviceLang(req, user) {
+  if (user.lang) return user.lang
+  const lang = req.cookies?.pb_lang
+  if (!lang || !VALID_LANGS.has(lang)) return null
+  await query('UPDATE users SET lang = $1 WHERE id = $2', [lang, user.id])
+  user.lang = lang
+  return lang
+}
+
+// Where to send a signed-in reader: the language picker only if neither the
+// account nor the device has a language yet.
+function nextStep(returnUrl, user) {
+  if (!user.lang) return `/language?return=${encodeURIComponent(returnUrl)}`
+  return returnUrl
+}
+
 function buildSessionToken(user) {
   return signSessionToken({
     sub:                user.id,
@@ -90,7 +120,7 @@ function buildSessionToken(user) {
 // cookies. Returns the full user row, or null when the token is missing,
 // unknown, expired, or revoked (reuse detection revokes the whole chain).
 
-async function redeemRefreshToken(req, res) {
+export async function redeemRefreshToken(req, res) {
   const raw = req.cookies?.pb_refresh
   if (!raw) return null
 
@@ -112,7 +142,21 @@ async function redeemRefreshToken(req, res) {
   }
   const session = rows[0]
 
-  if (session.revoked_at) {
+  // Two callers on one page (the header's profile check and the article gate,
+  // or two open tabs) can both present the same refresh token when the 1-hour
+  // session lapses. The first rotates it; the second used to look like token
+  // theft and signed the reader out everywhere. A token rotated (not logged
+  // out) in the last 60 seconds is a benign race: rotate again.
+  let benignRace = false
+  if (session.revoked_at && Date.now() - new Date(session.revoked_at).getTime() < 60_000) {
+    const { rows: kids } = await query(
+      'SELECT 1 FROM sessions WHERE rotated_from = $1 AND revoked_at IS NULL LIMIT 1',
+      [session.id]
+    )
+    benignRace = kids.length > 0
+  }
+
+  if (session.revoked_at && !benignRace) {
     const { rowCount } = await query(
       'UPDATE sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL',
       [session.user_id]
@@ -141,7 +185,7 @@ async function redeemRefreshToken(req, res) {
   const ttlDays = session.role === 'guest' ? config.jwt.guestRefreshTtlDays : config.jwt.refreshTtlDays
   const expires = new Date(Date.now() + ttlDays * 24 * 60 * 60 * 1000)
 
-  await query(`UPDATE sessions SET revoked_at = NOW() WHERE id = $1`, [session.id])
+  if (!benignRace) await query(`UPDATE sessions SET revoked_at = NOW() WHERE id = $1`, [session.id])
   await query(
     `INSERT INTO sessions (user_id, refresh_token_hash, user_agent, ip, expires_at, rotated_from)
      VALUES ($1, $2, $3, $4, $5, $6)`,
@@ -153,10 +197,8 @@ async function redeemRefreshToken(req, res) {
     picture_url: session.picture_url, lang: session.lang, role: session.role,
     cross_lang_routing: session.cross_lang_routing,
   }
-  const sessionToken = session.role === 'guest'
-    ? signSessionToken({ sub: fullUser.id, role: 'guest', lang: fullUser.lang })
-    : buildSessionToken(fullUser)
-  setSessionCookies(res, sessionToken, newRaw, fullUser.lang)
+  await adoptDeviceLang(req, fullUser)
+  setSessionCookies(res, tokenFor(fullUser), newRaw, fullUser.lang)
   return fullUser
 }
 
@@ -190,8 +232,13 @@ router.get('/login', async (req, res, next) => {
 
     const existing = notice ? null : verifySessionToken(req.cookies?.pb_session)
     if (keep(existing)) {
-      if (!existing.lang) return res.redirect(`/language?return=${encodeURIComponent(returnUrl)}`)
-      return res.redirect(returnUrl)
+      if (!existing.lang && req.cookies?.pb_lang) {
+        // Session predates the device's language choice: refresh it so the
+        // new JWT carries the language, then carry on.
+        const user = await redeemRefreshToken(req, res)
+        if (user) return res.redirect(nextStep(returnUrl, user))
+      }
+      return res.redirect(nextStep(returnUrl, { lang: existing.lang || req.cookies?.pb_lang }))
     }
 
     // 2. Known device — silent re-auth from the refresh token. This is what
@@ -199,10 +246,7 @@ router.get('/login', async (req, res, next) => {
     //    though the session JWT itself is short-lived.
     if (!existing && !notice) {
       const user = await redeemRefreshToken(req, res)
-      if (keep(user)) {
-        if (!user.lang) return res.redirect(`/language?return=${encodeURIComponent(returnUrl)}`)
-        return res.redirect(returnUrl)
-      }
+      if (keep(user)) return res.redirect(nextStep(returnUrl, user))
     }
 
     // 3. Anonymous or guest — offer the choice (Google or guest).
@@ -223,6 +267,14 @@ router.get('/login/google', async (req, res) => {
   if (!ok) return res.status(429).json({ error: 'Too many requests' })
 
   const returnUrl = isSafeReturn(req.query.return) ? req.query.return : config.defaultRedirect
+
+  // A signed-in member who lands here (stale "Sign in" link on a cached page,
+  // or a site that could not see the session) goes straight back.
+  if (req.query.switch !== '1') {
+    const existing = verifySessionToken(req.cookies?.pb_session)
+    if (existing && existing.role !== 'guest') return res.redirect(nextStep(returnUrl, { lang: existing.lang || req.cookies?.pb_lang }))
+  }
+
   const { verifier, challenge } = generatePkce()
   const state = randomBytes(16).toString('hex')
   stateStore.set(state, { return: returnUrl, verifier, expires: Date.now() + 10 * 60 * 1000 })
@@ -290,16 +342,21 @@ router.get('/callback/google', async (req, res, next) => {
       [userId]
     )
 
-    const refreshToken = await createSession(userId, ua, ip, config.jwt.refreshTtlDays)
-    const sessionToken = buildSessionToken(fullUser)
+    await adoptDeviceLang(req, fullUser)
 
-    setSessionCookies(res, sessionToken, refreshToken, fullUser.lang)
-
-    // If lang not set → language onboarding first
-    if (!fullUser.lang) {
-      return res.redirect(`/language?return=${encodeURIComponent(returnUrl)}`)
+    // Upgrading from guest on this device: retire the guest session.
+    if (req.cookies?.pb_refresh) {
+      await query(
+        'UPDATE sessions SET revoked_at = NOW() WHERE refresh_token_hash = $1 AND revoked_at IS NULL',
+        [hashToken(req.cookies.pb_refresh)]
+      )
     }
-    res.redirect(returnUrl)
+
+    const refreshToken = await createSession(userId, ua, ip, config.jwt.refreshTtlDays)
+    setSessionCookies(res, buildSessionToken(fullUser), refreshToken, fullUser.lang)
+
+    // Language picker only if neither the account nor the device has one.
+    res.redirect(nextStep(returnUrl, fullUser))
   } catch (err) {
     // Log the real cause, show the visitor a retry instead of a bare 500.
     console.error('[callback/google] sign-in failed:', err?.message || err)
@@ -340,6 +397,15 @@ async function handleGuest(req, res, next) {
 
     const returnUrl = isSafeReturn(req.query.return) ? req.query.return : config.defaultRedirect
 
+    // Already signed in on this device (as a guest or a member)? Reuse it.
+    // Before 15 Dec every click minted a brand-new guest with no language,
+    // which sent the reader through the language picker again — the
+    // sign-in → language → sign-in loop.
+    const existing = verifySessionToken(req.cookies?.pb_session)
+    if (existing) return res.redirect(nextStep(returnUrl, { lang: existing.lang || req.cookies?.pb_lang }))
+    const renewed = await redeemRefreshToken(req, res)
+    if (renewed) return res.redirect(nextStep(returnUrl, renewed))
+
     // Guests have no real identity. Give them a unique, non-routable synthetic
     // email so the NOT NULL + UNIQUE constraint on users.email is satisfied
     // without a schema change. The .invalid TLD is reserved (RFC 2606).
@@ -348,23 +414,13 @@ async function handleGuest(req, res, next) {
       `INSERT INTO users (email, role) VALUES ($1, 'guest') RETURNING id, role, lang`,
       [guestEmail]
     )
+    await adoptDeviceLang(req, user)
 
     const ua = req.headers['user-agent']
     const refreshToken = await createSession(user.id, ua, ip, config.jwt.guestRefreshTtlDays)
+    setSessionCookies(res, tokenFor(user), refreshToken, user.lang)
 
-    const sessionToken = signSessionToken({
-      sub:  user.id,
-      role: 'guest',
-      lang: user.lang,
-    })
-
-    setSessionCookies(res, sessionToken, refreshToken, user.lang)
-
-    // Guests also need language onboarding before getting routed
-    if (!user.lang) {
-      return res.redirect(`/language?return=${encodeURIComponent(returnUrl)}`)
-    }
-    res.redirect(returnUrl)
+    res.redirect(nextStep(returnUrl, user))
   } catch (err) {
     next(err)
   }

@@ -1,0 +1,42 @@
+name: Deploy → WordPress sign-in gate (all sites)
+
+# The pb-auth-gate mu-plugin (paywall gate, account panel, cross-language
+# interstitial) is inlined into every article page on all 11 WordPress sites.
+# This ships it over FTP with wordpress-plugin/deploy-muplugin.py whenever it
+# changes on main. Needs the repo secret FTP_PASSWORD (the same shared Hostinger
+# FTP password the paisabot-wp-themes deploy uses).
+
+on:
+  push:
+    branches: [main]
+    paths: ['wordpress-plugin/pb-auth-gate/**', 'wordpress-plugin/deploy-muplugin.py']
+  workflow_dispatch:
+    inputs:
+      sites:
+        description: 'Space-separated site keys (blank = all, e.g. "qa hi")'
+        required: false
+        default: ''
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Check secret
+        env:
+          FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
+        run: |
+          if [ -z "$FTP_PASSWORD" ]; then
+            echo "::error::Add the FTP_PASSWORD secret to this repo (Settings → Secrets → Actions); same value as in paisabot-wp-themes."
+            exit 1
+          fi
+      - name: Syntax check gate JS
+        run: for f in wordpress-plugin/pb-auth-gate/*.js; do node --check "$f"; done
+      - name: Deploy mu-plugin
+        env:
+          FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
+        run: python wordpress-plugin/deploy-muplugin.py ${{ github.event.inputs.sites }}
