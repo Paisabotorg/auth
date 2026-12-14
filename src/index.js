@@ -72,6 +72,7 @@ app.use(rateLimit({
   skip:            (req) =>
     req.path === '/health' ||
     req.path === '/.well-known/jwks.json' ||
+    req.path === '/me/check' ||
     req.path.startsWith('/api/v1/story'),
 }))
 

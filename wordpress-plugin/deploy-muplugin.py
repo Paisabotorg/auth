@@ -210,7 +210,8 @@ def main():
         sys.exit(1)
 
     import getpass
-    password = getpass.getpass("\nFTP password (shared across all sites): ")
+    # CI (GitHub Actions) passes FTP_PASSWORD; locally we still prompt.
+    password = os.environ.get("FTP_PASSWORD") or getpass.getpass("\nFTP password (shared across all sites): ")
 
     results = {}
     for key in targets:

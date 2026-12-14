@@ -10,7 +10,7 @@ export async function requireAuth(req, res, next) {
 
   try {
     const { rows } = await query(
-      'SELECT id, email, name, picture_url, lang, role FROM users WHERE id = $1 AND status = $2',
+      'SELECT id, email, name, picture_url, lang, role, cross_lang_routing FROM users WHERE id = $1 AND status = $2',
       [payload.sub, 'active']
     )
     if (!rows.length) return res.status(401).json({ error: 'Unauthorised' })
@@ -28,7 +28,7 @@ export async function optionalAuth(req, res, next) {
     const payload = verifySessionToken(token)
     if (!payload) { req.user = null; return next() }
     const { rows } = await query(
-      'SELECT id, email, name, picture_url, lang, role FROM users WHERE id = $1 AND status = $2',
+      'SELECT id, email, name, picture_url, lang, role, cross_lang_routing FROM users WHERE id = $1 AND status = $2',
       [payload.sub, 'active']
     )
     req.user = rows[0] || null

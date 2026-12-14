@@ -1,6 +1,6 @@
 import { Router } from 'express'
-import { requireAuth } from '../middleware/requireAuth.js'
-import { signSessionToken } from '../lib/jwt.js'
+import { verifySessionToken } from '../lib/jwt.js'
+import { redeemRefreshToken, tokenFor } from './auth.js'
 import { query } from '../lib/db.js'
 import config, { isSafeReturn, langToOrigin, LANG_SUBDOMAIN } from '../config.js'
 
@@ -43,8 +43,11 @@ function resolveRedirect(returnUrl, lang) {
     const url = new URL(returnUrl)
     // Non-language property (markets, analyse, api…) — go straight back.
     if (!LANG_SITE_HOSTS.has(url.hostname)) return returnUrl
-    // Already on the chosen lang's edition — go straight back.
-    if (chosenOrigin && url.origin === chosenOrigin) return returnUrl
+    // Already on the chosen lang's edition — go straight back to the story.
+    // (www.paisabot.com and paisabot.com are the same English edition; before
+    // 15 Dec choosing English on www dropped the reader on the home page.)
+    const sameEdition = h => h.replace(/^www\./, '')
+    if (chosenOrigin && sameEdition(url.hostname) === sameEdition(new URL(chosenOrigin).hostname)) return returnUrl
     // Different-lang edition — send to the chosen lang's home.
     return chosenOrigin || config.defaultRedirect
   } catch {
@@ -69,9 +72,39 @@ function siteHintFromReturn(returnUrl) {
   return null
 }
 
+// The picker is a page people sit on: the 1-hour session can expire while it
+// is open, or the cookie can be missing on arrival. Renew from the refresh
+// token, and failing that send the reader to sign in — never a bare JSON 401
+// (that was a dead end in the old flow).
+async function sessionUser(req, res, next) {
+  try {
+    const payload = verifySessionToken(req.cookies?.pb_session)
+    let user = null
+    if (payload) {
+      const { rows } = await query(
+        `SELECT id, email, name, picture_url, lang, role, cross_lang_routing
+           FROM users WHERE id = $1 AND status = 'active'`,
+        [payload.sub]
+      )
+      user = rows[0] || null
+    }
+    if (!user) user = await redeemRefreshToken(req, res)
+    if (!user) {
+      const ret = req.body?.return || req.query.return
+      const back = isSafeReturn(ret) ? `&return=${encodeURIComponent(ret)}` : ''
+      return res.redirect(303, `/login?prompt=1${back}`)
+    }
+    req.user = user
+    next()
+  } catch (err) {
+    next(err)
+  }
+}
+
 // ── GET /language — render the picker ────────────────────────────────────────
 
-router.get('/', requireAuth, (req, res) => {
+router.get('/', sessionUser, (req, res) => {
+  res.set('Cache-Control', 'private, no-store')
   const returnUrl = isSafeReturn(req.query.return) ? req.query.return : ''
   const currentLang = req.user.lang || ''
   res.setHeader('Content-Type', 'text/html; charset=utf-8')
@@ -80,7 +113,7 @@ router.get('/', requireAuth, (req, res) => {
 
 // ── POST /language — save selection, re-mint cookies, redirect ────────────────
 
-router.post('/', requireAuth, async (req, res, next) => {
+router.post('/', sessionUser, async (req, res, next) => {
   try {
     const { lang, return: rawReturn, skip } = req.body
     const returnUrl = isSafeReturn(rawReturn) ? rawReturn : ''
@@ -95,21 +128,12 @@ router.post('/', requireAuth, async (req, res, next) => {
 
     await query('UPDATE users SET lang = $1 WHERE id = $2', [finalLang, req.user.id])
 
-    const { rows: [u] } = await query(
-      'SELECT id, email, name, picture_url, lang, role FROM users WHERE id = $1',
-      [req.user.id]
-    )
-
-    const sessionToken = signSessionToken({
-      sub: u.id, email: u.email, name: u.name,
-      picture: u.picture_url, lang: u.lang, role: u.role,
-    })
-
-    res.cookie('pb_session', sessionToken, SESSION_COOKIE_OPTS)
+    const u = { ...req.user, lang: finalLang }
+    res.cookie('pb_session', tokenFor(u), SESSION_COOKIE_OPTS)
     res.cookie('pb_lang', u.lang, LANG_COOKIE_OPTS)
 
-    const dest = resolveRedirect(returnUrl, finalLang)
-    res.redirect(dest)
+    // 303: the browser follows with a GET (no "resubmit form?" on Back).
+    res.redirect(303, resolveRedirect(returnUrl, finalLang))
   } catch (err) {
     next(err)
   }
@@ -236,12 +260,6 @@ main{flex:1 1 auto;overflow-y:auto;padding:var(--sp-9) var(--sp-7) 140px}
       <span class="sub">Economic Intelligence</span>
     </span>
   </a>
-  <div class="steps">
-    <span class="lbl">Step 1 of 3</span>
-    <span class="step-dot on"></span>
-    <span class="step-dot"></span>
-    <span class="step-dot"></span>
-  </div>
 </header>
 
 <main>
@@ -249,7 +267,7 @@ main{flex:1 1 auto;overflow-y:auto;padding:var(--sp-9) var(--sp-7) 140px}
     <section class="intro">
       <span class="kicker"><span class="dot"></span><span>Personalise your briefing</span></span>
       <h1>Read the markets in <em>your language.</em></h1>
-      <p class="deck">Choose the language for your headlines, market briefings and alerts. You can switch anytime from Settings.</p>
+      <p class="deck">Choose the language for your headlines, market briefings and alerts. We'll remember it on this device, and you can switch anytime.</p>
     </section>
     <div class="grid" id="grid" role="radiogroup" aria-label="Choose your news language"></div>
   </div>
@@ -345,10 +363,12 @@ btnCont.addEventListener('click', () => {
   toast.classList.add('show');
   fLang.value = selected.code;
   fSkip.value = '0';
-  setTimeout(() => form.submit(), 700);
+  btnCont.disabled = true; btnSkip.disabled = true;
+  setTimeout(() => form.submit(), 350);
 });
 
 btnSkip.addEventListener('click', () => {
+  btnCont.disabled = true; btnSkip.disabled = true;
   fLang.value = selected ? selected.code : '';
   fSkip.value = '1';
   form.submit();
