@@ -14,9 +14,8 @@ defined('ABSPATH') || exit;
 
 if (!defined('PB_AUTH_SERVICE'))    define('PB_AUTH_SERVICE',    'https://auth.paisabot.com');
 if (!defined('PB_GATE_MODE'))       define('PB_GATE_MODE',       'metered');   // 'metered' | 'immediate'
-if (!defined('PB_GATE_FREE_READS')) define('PB_GATE_FREE_READS', 1);
-if (!defined('PB_PRIVACY_URL'))     define('PB_PRIVACY_URL',     'https://paisabot.com/privacy/');
-if (!defined('PB_TERMS_URL'))       define('PB_TERMS_URL',       'https://paisabot.com/terms/');
+if (!defined('PB_GATE_FREE_READS')) define('PB_GATE_FREE_READS', 3);           // articles a day, reset at midnight IST
+// PB_PRIVACY_URL / PB_TERMS_URL may be set too; by default they are this edition's own pages (QA R2).
 
 // lang → subdomain map (te is the trap: lang=te, sub=tel)
 const PB_LANG_SUBDOMAIN = [
@@ -230,47 +229,7 @@ function pb_is_verified_crawler(): bool {
     return $cache[$ip];
 }
 
-// ── Metered gate counter (signed cookie, no server state) ────────────────────
-
-function pb_metered_increment(): int {
-    $secret = defined('AUTH_KEY') ? AUTH_KEY : 'pb_fallback';
-    $cookie = $_COOKIE['pb_reads'] ?? '';
-    $count  = 0;
-
-    if ($cookie) {
-        $parts = explode('.', $cookie, 2);
-        if (count($parts) === 2) {
-            [$data, $sig] = $parts;
-            if (hash_equals(hash_hmac('sha256', $data, $secret), $sig)) {
-                $count = (int) base64_decode($data);
-            }
-        }
-    }
-
-    $count++;
-    $data = base64_encode((string) $count);
-    $sig  = hash_hmac('sha256', $data, $secret);
-    setcookie('pb_reads', "$data.$sig", [
-        'expires'  => time() + 86400,
-        'path'     => '/',
-        'secure'   => is_ssl(),
-        'httponly' => false,
-        'samesite' => 'Lax',
-    ]);
-    return $count;
-}
-
-// ── Gate decision ─────────────────────────────────────────────────────────────
-
-function pb_should_gate(): bool {
-    if (pb_is_authed())          return false;
-    if (pb_is_verified_crawler()) return false;
-    if (PB_GATE_MODE === 'metered') {
-        return pb_metered_increment() > PB_GATE_FREE_READS;
-    }
-    return true; // immediate
-}
-
+// Counting and the decision live in gate.js: PHP does not run on cached pages.
 // Body class is no longer set server-side — JS adds pb-gated-visible after
 // evaluating the localStorage counter, which works on cached pages.
 
@@ -282,7 +241,7 @@ function pb_should_gate(): bool {
 // Hostinger CDN (hcdn) — which caches static assets and ignores ?ver= query
 // strings — can never serve a stale gate. The HTML carries the current code.
 add_action('wp_enqueue_scripts', function () {
-    if (!is_singular()) return;
+    if (!is_singular('post')) return;                // stories only: About, Privacy etc. are never metered
     if (pb_is_verified_crawler()) return;
 
     $dir = plugin_dir_path(__FILE__);
@@ -302,6 +261,7 @@ add_action('wp_enqueue_scripts', function () {
         'guestUrl'    => pb_guest_url(),
         'gateMode'    => PB_GATE_MODE,
         'freeReads'   => PB_GATE_FREE_READS,
+        'postId'      => get_the_ID(),
     ]);
     if ($js) wp_add_inline_script('pb-gate', "window.PB_GATE=$cfg;\n$js");
 });
@@ -401,15 +361,15 @@ add_action('wp_enqueue_scripts', function () {
 }, 11); // after the gate enqueue at priority 10
 
 add_action('wp_footer', function () {
-    if (!is_singular()) return;
+    if (!is_singular('post')) return;
     if (pb_is_verified_crawler()) return;
     // Gate HTML always present; gate.js decides whether to show it based on
     // localStorage read count and pb_session cookie — works on cached pages.
 
     $login_url = esc_url(pb_google_url());
     $guest_url = esc_url(pb_guest_url());
-    $privacy   = esc_url(PB_PRIVACY_URL);
-    $terms     = esc_url(PB_TERMS_URL);
+    $privacy   = esc_url(defined('PB_PRIVACY_URL') ? PB_PRIVACY_URL : home_url('/privacy-policy/'));
+    $terms     = esc_url(defined('PB_TERMS_URL')   ? PB_TERMS_URL   : home_url('/terms/'));
 
     // Logo mark SVG (inline, no external request)
     $logo_svg = '<svg viewBox="0 0 40 40" width="50" height="50" fill="none" aria-hidden="true">

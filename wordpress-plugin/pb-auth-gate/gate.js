@@ -13,7 +13,7 @@
  *   1. GET /me/check says authenticated?        → reader is signed in, no gate.
  *   2. Refresh token present and POST /refresh succeeds? → renewed, no gate.
  *   3. Auth service unreachable?                 → fail open (no gate).
- *   4. Metered: read count > freeReads? / immediate mode → show gate.
+ *   4. Metered: more than freeReads different articles today (IST)? / immediate mode → show gate.
  */
 (function () {
   'use strict';
@@ -21,7 +21,7 @@
   var cfg = window.PB_GATE;
   if (!cfg) return;
 
-  var FREE_READS  = cfg.freeReads   || 2;
+  var FREE_READS  = cfg.freeReads == null ? 3 : Number(cfg.freeReads);   // articles a day; 0 = none
   var MODE        = cfg.gateMode    || 'metered';
   var AUTH_SVC    = cfg.authService || 'https://auth.paisabot.com';
   var COUNTER_KEY = 'pb_reads';
@@ -31,13 +31,26 @@
   var spinner = document.getElementById('pb-gate-spinner');
   if (!root) return;
 
-  function getReadCount() {
-    try { return parseInt(localStorage.getItem(COUNTER_KEY) || '0', 10) || 0; } catch (e) { return 0; }
+  // The free articles opened today, India time (QA R4): {day: "2026-12-20", ids: ["123", ...]}.
+  // The old counter was a bare number that never reset, so one article used up the free reads for good.
+  function istDay() {
+    return new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
   }
-  function incrementReadCount() {
-    var n = getReadCount() + 1;
-    try { localStorage.setItem(COUNTER_KEY, String(n)); } catch (e) {}
-    return n;
+  function todaysReads() {
+    try {
+      var v = JSON.parse(localStorage.getItem(COUNTER_KEY) || 'null');
+      if (v && v.day === istDay() && Array.isArray(v.ids)) return v.ids;
+    } catch (e) {}
+    return [];
+  }
+  // True if this article is one of today's free ones. Opening it again does not use another.
+  function freeRead() {
+    var ids = todaysReads(), id = String(cfg.postId || location.pathname);
+    if (ids.indexOf(id) >= 0) return true;
+    if (ids.length >= FREE_READS) return false;
+    ids.push(id);
+    try { localStorage.setItem(COUNTER_KEY, JSON.stringify({ day: istDay(), ids: ids })); } catch (e) {}
+    return true;
   }
 
   function call(path, method) {
@@ -83,7 +96,7 @@
 
   function decideGate() {
     if (MODE === 'immediate') { revealGate(); return; }
-    if (incrementReadCount() > FREE_READS) revealGate();
+    if (!freeRead()) revealGate();
     // else: free read, gate stays hidden
   }
 
