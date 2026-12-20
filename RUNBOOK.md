@@ -38,24 +38,23 @@ ssh -i ~/.ssh/hostinger_paisabot root@187.127.172.162 \
 ```
 If startup fails: `pm2 logs paisabot-auth --lines 30 --nostream`.
 
-## Deploy the gate mu-plugin (FTP)
+## Deploy the gate mu-plugin (SSH)
 
-Use `wordpress-plugin/deploy-muplugin.py` (auto-tries FTPS, falls back to FTP —
-the `ta/mr/gu/kn/bn/or` accounts require TLS). Deploy QA first, verify, then prod.
+Use `wordpress-plugin/deploy-muplugin.py`. It signs in with the hosting key
+(`~/.ssh/paisabot_hosting_deploy` here, the `HOSTING_SSH_*` secrets in CI).
+`--list` shows the target folders and `--dry-run` shows what would be sent;
+neither changes anything. Deploy QA first, verify, then prod.
 A WordPress critical error (HTTP 500) after deploy almost always means a PHP
 syntax slip — re-check the edited file and redeploy just that file.
 
 **Rollback:** delete `wp-content/mu-plugins/pb-auth-gate/` and the loader
-`wp-content/mu-plugins/pb-auth-gate.php` via FTP → site reverts to fully open
+`wp-content/mu-plugins/pb-auth-gate.php` over SSH → site reverts to fully open
 instantly, no theme change needed.
 
 ## Site topology gotchas (learned the hard way)
 
-- **Docroots live under `domains/<host>/public_html/`.** Subdomain FTP users
-  (`u928714162.hi.paisabot.com`) land directly in their docroot. The MAIN
-  account (`u928714162`) lands in a home dir where `cwd public_html` **fails** —
-  the real apex docroot is `domains/paisabot.com/public_html`. `deploy-muplugin.py`
-  now encodes this via the `base` key; don't revert it.
+- **Docroots live under `domains/<host>/public_html/`** of the one hosting
+  account (`u928714162`). `deploy-muplugin.py` lists each one in `SITES`.
 - **Gate CSS/JS are inlined** into the page HTML (not enqueued as files) because
   Hostinger HCDN (`server: hcdn`) and Cloudflare cache static assets and ignore
   `?ver=` busting. Inlining rides the (uncached, no-store) HTML so deploys take
@@ -69,8 +68,7 @@ instantly, no theme change needed.
   `Host: hi` → WordPress — purely a Host→vhost fault, not DNS/CDN/files). Fix:
   delete the addon sites in hPanel, recreate as subdomains of `paisabot.com` via
   `createWebsiteSubdomainV1`. Docroots are now
-  `domains/paisabot.com/public_html/<sub>` and they deploy via the MAIN FTP user
-  (`u928714162`) — see `deploy-muplugin.py`. After recreating, Hostinger AutoSSL
+  `domains/paisabot.com/public_html/<sub>` and are listed in `deploy-muplugin.py`. After recreating, Hostinger AutoSSL
   issues each origin cert asynchronously; until then Cloudflare (SSL mode "full")
   returns **HTTP 525**. A WP reinstall does NOT rebuild a vhost — only
   delete+recreate does.
@@ -82,7 +80,7 @@ instantly, no theme change needed.
    - `wordpress-plugin/pb-auth-gate/pb-auth-gate.php` `PB_LANG_SUBDOMAIN`
    - `wordpress-plugin/deploy-muplugin.py` `SITES`
 2. Add the new origin to `ALLOWED_ORIGINS` in `src/config.js`, redeploy service.
-3. Deploy the mu-plugin + loader to the new site (FTP).
+3. Deploy the mu-plugin + loader to the new site (SSH).
 4. In Hostinger hPanel: enable **Force HTTPS** for the site.
 5. Verify: open a post in incognito → 3rd read shows the gate; `pb_session`
    cookie is honoured across `*.paisabot.com`.

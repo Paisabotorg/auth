@@ -2,20 +2,28 @@ name: Deploy → WordPress sign-in gate (all sites)
 
 # The pb-auth-gate mu-plugin (paywall gate, account panel, cross-language
 # interstitial) is inlined into every article page on all 11 WordPress sites.
-# This ships it over FTP with wordpress-plugin/deploy-muplugin.py whenever it
-# changes on main. Needs the repo secret FTP_PASSWORD (the same shared Hostinger
-# FTP password the paisabot-wp-themes deploy uses).
+# This ships it over SSH with wordpress-plugin/deploy-muplugin.py whenever it
+# changes on main. Needs the repo secrets HOSTING_SSH_KEY, HOSTING_SSH_HOST,
+# HOSTING_SSH_PORT and HOSTING_SSH_USER (same values as in paisabot-wp-themes).
 
 on:
   push:
     branches: [main]
-    paths: ['wordpress-plugin/pb-auth-gate/**', 'wordpress-plugin/deploy-muplugin.py']
+    paths:
+      - 'wordpress-plugin/pb-auth-gate/**'
+      - 'wordpress-plugin/deploy-muplugin.py'
+      - 'wordpress-plugin/deploy_known_hosts'
   workflow_dispatch:
     inputs:
       sites:
         description: 'Space-separated site keys (blank = all, e.g. "qa hi")'
         required: false
         default: ''
+      mode:
+        description: 'list = show folders, dry-run = show what would be sent, deploy = send it'
+        type: choice
+        options: [list, dry-run, deploy]
+        default: list
 
 jobs:
   deploy:
@@ -26,17 +34,20 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Check secret
-        env:
-          FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
-        run: |
-          if [ -z "$FTP_PASSWORD" ]; then
-            echo "::error::Add the FTP_PASSWORD secret to this repo (Settings → Secrets → Actions); same value as in paisabot-wp-themes."
-            exit 1
-          fi
       - name: Syntax check gate JS
         run: for f in wordpress-plugin/pb-auth-gate/*.js; do node --check "$f"; done
       - name: Deploy mu-plugin
         env:
-          FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
-        run: python wordpress-plugin/deploy-muplugin.py ${{ github.event.inputs.sites }}
+          HOSTING_SSH_KEY: ${{ secrets.HOSTING_SSH_KEY }}
+          HOSTING_SSH_HOST: ${{ secrets.HOSTING_SSH_HOST }}
+          HOSTING_SSH_PORT: ${{ secrets.HOSTING_SSH_PORT }}
+          HOSTING_SSH_USER: ${{ secrets.HOSTING_SSH_USER }}
+          SITES: ${{ github.event.inputs.sites }}
+          MODE: ${{ github.event.inputs.mode || 'deploy' }}
+        run: |
+          case "$MODE" in
+            list|dry-run) flag="--$MODE" ;;
+            *) flag="" ;;
+          esac
+          # $flag and $SITES are meant to split into separate words
+          python wordpress-plugin/deploy-muplugin.py $flag $SITES
