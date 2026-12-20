@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
 """
-deploy-muplugin.py — Deploy pb-auth-gate mu-plugin to Paisabot WP sites via FTP.
+deploy-muplugin.py — Deploy the pb-auth-gate mu-plugin to Paisabot WP sites over SSH.
 
 Usage:
-    python3 deploy-muplugin.py                   # deploy to all sites
+    python3 deploy-muplugin.py --list            # only list each site's target folder
+    python3 deploy-muplugin.py --dry-run qa      # show what would be sent, send nothing
     python3 deploy-muplugin.py qa                # deploy to qa only (recommended first)
     python3 deploy-muplugin.py qa hi ml tel      # specific sites
+    python3 deploy-muplugin.py                   # all sites
+
+CI reads the secrets HOSTING_SSH_KEY, HOSTING_SSH_HOST, HOSTING_SSH_PORT and
+HOSTING_SSH_USER. On a Mac the key is ~/.ssh/paisabot_hosting_deploy.
 
 Rollback:
-    Delete the mu-plugin via FTP or SSH:
-        rm -rf /public_html/wp-content/mu-plugins/pb-auth-gate/
-    Sites revert to open (ungated) immediately — no theme change needed.
+    Delete wp-content/mu-plugins/pb-auth-gate.php in the site's folder. The site
+    is open (ungated) again immediately — no theme change needed.
 
 Adding a new language site:
     1. Add an entry to SITES below (copy an existing Indic site entry).
@@ -19,223 +23,160 @@ Adding a new language site:
     4. Verify the gate appears on qa equivalent first.
 """
 
-import ftplib
+import argparse
+import atexit
 import os
-import ssl
+import shlex
+import shutil
+import subprocess
 import sys
-import time
+import tempfile
+from pathlib import Path
 
 # ── Config ──────────────────────────────────────────────────────────────────
 
-FTP_HOST = "217.21.85.66"
-FTP_PORT = 21
+DEFAULT_HOST = "217.21.85.66"
+DEFAULT_PORT = "65002"
+DEFAULT_USER = "u928714162"
 
-LOCAL_PLUGIN = os.path.join(os.path.dirname(__file__), "pb-auth-gate")
-REMOTE_DIR   = "wp-content/mu-plugins/pb-auth-gate"
+HERE         = Path(__file__).resolve().parent
+KNOWN_HOSTS  = HERE / "deploy_known_hosts"
+LOCAL_PLUGIN = HERE / "pb-auth-gate"
+REMOTE_MU    = "wp-content/mu-plugins"
 
 # WordPress only auto-loads .php files at the mu-plugins ROOT (not subdirs), so a
 # one-line loader stub is required alongside the plugin directory.
-LOADER_REMOTE = "wp-content/mu-plugins/pb-auth-gate.php"
-LOADER_BODY   = b"<?php require_once __DIR__ . '/pb-auth-gate/pb-auth-gate.php';\n"
+LOADER_BODY = "<?php require_once __DIR__ . '/pb-auth-gate/pb-auth-gate.php';\n"
 
-# Docroot base per FTP account. Subdomain FTP users land directly in their
-# docroot (base ""). The MAIN account (u928714162) lands in the home dir whose
-# `cwd public_html` FAILS — its real docroot is domains/paisabot.com/public_html.
-
+# Each site's WordPress folder, from the hosting account's home directory.
+# hi/ml/tel/qa are separate sites; ta/mr/gu/kn/bn/or are folders inside paisabot.com.
 SITES = {
-    "qa": {
-        "label": "qa.paisabot.com",
-        "user":  "u928714162.qa.paisabot.com",
-    },
-    "paisabot": {
-        "label": "paisabot.com",
-        "user":  "u928714162",
-        "base":  "domains/paisabot.com/public_html",
-    },
-    "hi": {
-        "label": "hi.paisabot.com",
-        "user":  "u928714162.hi.paisabot.com",
-    },
-    "ml": {
-        "label": "ml.paisabot.com",
-        "user":  "u928714162.ml.paisabot.com",
-    },
-    "tel": {
-        "label": "tel.paisabot.com",
-        "user":  "u928714162.tel.paisabot.com",
-    },
-    # ta/mr/gu/kn/bn/or were re-created as SUBDOMAINS of paisabot.com (not addon
-    # sites) to dodge a broken addon-vhost mapping that served the parking page.
-    # They live as subdirectories under the MAIN account's docroot, so deploy via
-    # the main FTP user (u928714162) with base domains/paisabot.com/public_html/<sub>.
-    "ta": {
-        "label": "ta.paisabot.com",
-        "user":  "u928714162",
-        "base":  "domains/paisabot.com/public_html/ta",
-    },
-    "mr": {
-        "label": "mr.paisabot.com",
-        "user":  "u928714162",
-        "base":  "domains/paisabot.com/public_html/mr",
-    },
-    "gu": {
-        "label": "gu.paisabot.com",
-        "user":  "u928714162",
-        "base":  "domains/paisabot.com/public_html/gu",
-    },
-    "kn": {
-        "label": "kn.paisabot.com",
-        "user":  "u928714162",
-        "base":  "domains/paisabot.com/public_html/kn",
-    },
-    "bn": {
-        "label": "bn.paisabot.com",
-        "user":  "u928714162",
-        "base":  "domains/paisabot.com/public_html/bn",
-    },
-    "or": {
-        "label": "or.paisabot.com",
-        "user":  "u928714162",
-        "base":  "domains/paisabot.com/public_html/or",
-    },
+    "qa":       {"label": "qa.paisabot.com",  "docroot": "domains/qa.paisabot.com/public_html"},
+    "paisabot": {"label": "paisabot.com",     "docroot": "domains/paisabot.com/public_html"},
+    "hi":       {"label": "hi.paisabot.com",  "docroot": "domains/hi.paisabot.com/public_html"},
+    "ml":       {"label": "ml.paisabot.com",  "docroot": "domains/ml.paisabot.com/public_html"},
+    "tel":      {"label": "tel.paisabot.com", "docroot": "domains/tel.paisabot.com/public_html"},
+    "ta":       {"label": "ta.paisabot.com",  "docroot": "domains/paisabot.com/public_html/ta"},
+    "mr":       {"label": "mr.paisabot.com",  "docroot": "domains/paisabot.com/public_html/mr"},
+    "gu":       {"label": "gu.paisabot.com",  "docroot": "domains/paisabot.com/public_html/gu"},
+    "kn":       {"label": "kn.paisabot.com",  "docroot": "domains/paisabot.com/public_html/kn"},
+    "bn":       {"label": "bn.paisabot.com",  "docroot": "domains/paisabot.com/public_html/bn"},
+    "or":       {"label": "or.paisabot.com",  "docroot": "domains/paisabot.com/public_html/or"},
 }
 
-EXCLUDE_FILES = {".DS_Store", ".gitignore", "__pycache__"}
+EXCLUDE = (".DS_Store", ".gitignore", "__pycache__")
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
-def ftp_mkdir_p(ftp, path):
-    """Create remote directory tree, ignoring already-exists errors."""
-    parts = path.strip("/").split("/")
-    current = ""
-    for part in parts:
-        current = f"{current}/{part}" if current else part
-        try:
-            ftp.mkd(current)
-        except ftplib.error_perm:
-            pass  # already exists
-
-
-def upload_dir(ftp, local_dir, remote_dir):
-    ftp_mkdir_p(ftp, remote_dir)
-    total = 0
-    for entry in sorted(os.listdir(local_dir)):
-        if entry in EXCLUDE_FILES:
-            continue
-        local_path  = os.path.join(local_dir, entry)
-        remote_path = f"{remote_dir}/{entry}"
-        if os.path.isdir(local_path):
-            sub_total = upload_dir(ftp, local_path, remote_path)
-            total += sub_total
-        else:
-            with open(local_path, "rb") as f:
-                ftp.storbinary(f"STOR {remote_path}", f)
-            print(f"    ✓ {entry}")
-            total += 1
-    return total
-
-
-def _ftp_connect(user, password):
-    """Try explicit FTPS first, fall back to plain FTP."""
-    try:
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-        ftp = ftplib.FTP_TLS(context=ctx)
-        ftp.connect(FTP_HOST, FTP_PORT, timeout=30)
-        ftp.auth()
-        ftp.login(user, password)
-        ftp.prot_p()
-        ftp.set_pasv(True)
-        return ftp
-    except Exception:
-        ftp = ftplib.FTP()
-        ftp.connect(FTP_HOST, FTP_PORT, timeout=30)
-        ftp.login(user, password)
-        ftp.set_pasv(True)
-        return ftp
-
-
-def deploy_site(key, cfg, password):
-    label = cfg["label"]
-    user  = cfg["user"]
-    base  = cfg.get("base", "")
-    print(f"\n{'─'*60}")
-    print(f"  → {label}")
-    print(f"{'─'*60}")
-
-    ftp = _ftp_connect(user, password)
-
-    # cd into the account's docroot. Explicit `base` (e.g. the main account's
-    # domains/paisabot.com/public_html) wins; otherwise try public_html and
-    # ignore failure — subdomain users already land in their docroot.
-    if base:
-        ftp_mkdir_p(ftp, base)
-        ftp.cwd(base)
+def connect_options():
+    """ssh command + user@host. CI passes the private key itself in HOSTING_SSH_KEY;
+    on a Mac the key file is used. The server's identity is pinned in
+    deploy_known_hosts, so a changed or fake server is refused."""
+    key = os.environ.get("HOSTING_SSH_KEY", "")
+    if key:
+        fd, path = tempfile.mkstemp(prefix="hosting-key-")      # created 0600
+        with os.fdopen(fd, "w") as f:
+            f.write(key.replace("\r\n", "\n").rstrip("\n") + "\n")
+        atexit.register(lambda: os.path.exists(path) and os.remove(path))
     else:
-        try:
-            ftp.cwd("public_html")
-        except ftplib.error_perm:
-            pass
+        path = os.path.expanduser(os.environ.get("HOSTING_SSH_KEY_FILE") or "~/.ssh/paisabot_hosting_deploy")
+        if os.environ.get("CI") or not os.path.exists(path):
+            sys.exit("No SSH key: set the HOSTING_SSH_KEY secret (CI) or HOSTING_SSH_KEY_FILE (local).")
+    host = os.environ.get("HOSTING_SSH_HOST") or DEFAULT_HOST
+    port = os.environ.get("HOSTING_SSH_PORT") or DEFAULT_PORT
+    user = os.environ.get("HOSTING_SSH_USER") or DEFAULT_USER
+    ssh = ["ssh", "-i", path, "-p", port,
+           "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "ConnectTimeout=30", "-o", "ConnectionAttempts=3",
+           "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={KNOWN_HOSTS}"]
+    return ssh, f"{user}@{host}"
 
-    start = time.time()
-    # Loader stub at mu-plugins root (WP ignores subdir-only plugins).
-    ftp_mkdir_p(ftp, "wp-content/mu-plugins")
-    from io import BytesIO
-    ftp.storbinary(f"STOR {LOADER_REMOTE}", BytesIO(LOADER_BODY))
-    count = 1 + upload_dir(ftp, LOCAL_PLUGIN, REMOTE_DIR)
-    ftp.quit()
 
-    elapsed = time.time() - start
-    print(f"  ✅ {count} files in {elapsed:.1f}s")
-    return True
+def remote(ssh, target, command):
+    return subprocess.run([*ssh, target, command], capture_output=True, text=True, timeout=120)
+
+
+def set_modes(folder):
+    """755 for folders, 644 for files, as the web server expects (rsync copies these)."""
+    folder.chmod(0o755)
+    for f in folder.rglob("*"):
+        f.chmod(0o755 if f.is_dir() else 0o644)
+
+
+def rsync(ssh, target, src, dest, dry_run):
+    """Copy the contents of src into dest. Only changed files are sent, each is
+    swapped in whole, and nothing on the server is ever deleted."""
+    cmd = ["rsync", "-rcz", "-p", "--itemize-changes",
+           "-e", shlex.join(ssh)]
+    if dry_run:
+        cmd.append("--dry-run")
+    out = subprocess.run([*cmd, f"{src}/", f"{target}:{dest}/"], capture_output=True, text=True, timeout=900)
+    changed = [l for l in out.stdout.splitlines() if l[:2] in ("<f", ">f")]
+    for line in changed:
+        print(f"    {'would send' if dry_run else 'sent'} {line.split(maxsplit=1)[1]}")
+    if out.returncode:
+        raise RuntimeError(f"rsync failed ({out.returncode}): {out.stderr.strip()[-500:]}")
+    return len(changed)
+
+
+def list_site(ssh, target, cfg):
+    root = cfg["docroot"]
+    out = remote(ssh, target, f"cd {shlex.quote(root)} && test -f wp-config.php && pwd && ls -l {REMOTE_MU}")
+    print(out.stdout.rstrip() or "    (nothing listed)")
+    if out.returncode:
+        raise RuntimeError(out.stderr.strip() or f"{root} is not a WordPress folder")
+
+
+def deploy_site(ssh, target, cfg, plugin, loader, dry_run):
+    root = cfg["docroot"]
+    # Never create a site folder by mistake: WordPress must already be there.
+    check = remote(ssh, target, f"test -f {shlex.quote(root)}/wp-config.php")
+    if check.returncode:
+        raise RuntimeError(check.stderr.strip() or f"{root} is not a WordPress folder")
+    # Plugin first, loader last: the loader must never point at a missing file.
+    n = rsync(ssh, target, plugin, f"{root}/{REMOTE_MU}/pb-auth-gate", dry_run)
+    n += rsync(ssh, target, loader, f"{root}/{REMOTE_MU}", dry_run)
+    print(f"  {n} file(s) {'would change' if dry_run else 'updated'}")
 
 
 # ── Main ─────────────────────────────────────────────────────────────────────
 
 def main():
-    targets = sys.argv[1:] if len(sys.argv) > 1 else list(SITES.keys())
-
-    unknown = [t for t in targets if t not in SITES]
+    ap = argparse.ArgumentParser(description="Deploy the pb-auth-gate mu-plugin over SSH.")
+    ap.add_argument("sites", nargs="*", help=f"any of: {', '.join(SITES)} (default: all)")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--list", action="store_true", help="only list the target folders")
+    mode.add_argument("--dry-run", action="store_true", help="show what would be sent, send nothing")
+    args = ap.parse_args()
+    unknown = [s for s in args.sites if s not in SITES]
     if unknown:
-        print(f"Unknown site(s): {', '.join(unknown)}")
-        print(f"Valid: {', '.join(SITES.keys())}")
-        sys.exit(1)
+        ap.error(f"unknown site(s): {', '.join(unknown)}")
 
-    print(f"\nDeploying pb-auth-gate mu-plugin to: {', '.join(targets)}")
-    print(f"Local source: {LOCAL_PLUGIN}")
+    ssh, target = connect_options()
+    failed = []
+    with tempfile.TemporaryDirectory(prefix="gate-") as tmp:
+        plugin, loader = Path(tmp) / "plugin", Path(tmp) / "loader"
+        shutil.copytree(LOCAL_PLUGIN, plugin, ignore=shutil.ignore_patterns(*EXCLUDE))
+        loader.mkdir()
+        (loader / "pb-auth-gate.php").write_text(LOADER_BODY)
+        set_modes(plugin)
+        set_modes(loader)
+        for key in args.sites or SITES:
+            cfg = SITES[key]
+            print(f"\n── {cfg['label']}", flush=True)
+            try:
+                if args.list:
+                    list_site(ssh, target, cfg)
+                else:
+                    deploy_site(ssh, target, cfg, plugin, loader, args.dry_run)
+            except Exception as e:                   # noqa: BLE001 — one site must not stop the rest
+                print(f"  ❌ {e}")
+                failed.append(cfg["label"])
 
-    if not os.path.isdir(LOCAL_PLUGIN):
-        print(f"ERROR: plugin directory not found: {LOCAL_PLUGIN}")
-        sys.exit(1)
-
-    import getpass
-    # CI (GitHub Actions) passes FTP_PASSWORD; locally we still prompt.
-    password = os.environ.get("FTP_PASSWORD") or getpass.getpass("\nFTP password (shared across all sites): ")
-
-    results = {}
-    for key in targets:
-        try:
-            results[key] = deploy_site(key, SITES[key], password)
-        except Exception as e:
-            print(f"  ❌ FAILED: {e}")
-            results[key] = False
-
-    print(f"\n{'═'*60}")
-    print("  SUMMARY")
-    print(f"{'═'*60}")
-    for key, ok in results.items():
-        status = "✅" if ok else "❌"
-        print(f"  {status}  {SITES[key]['label']}")
-
-    failed = [k for k, ok in results.items() if not ok]
     if failed:
-        print(f"\nFailed: {', '.join(failed)}")
-        sys.exit(1)
-    else:
-        print("\nAll sites deployed successfully.")
-        print("\nVerify at: https://qa.paisabot.com (open a new incognito window)")
-        print("Rollback:  Delete wp-content/mu-plugins/pb-auth-gate/ via FTP on any site")
+        sys.exit(f"\nFailed: {', '.join(failed)}")
+    print("\n✅ " + ("Folders listed; nothing was changed." if args.list
+                    else "Dry run only; nothing was changed." if args.dry_run
+                    else "All requested sites deployed. Check https://qa.paisabot.com in a new private window."))
 
 
 if __name__ == "__main__":

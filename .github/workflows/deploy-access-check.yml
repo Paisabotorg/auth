@@ -1,0 +1,28 @@
+name: Deploy access check
+
+# Signs in to the hosting and lists each site's target folder. Sends nothing.
+
+on:
+  pull_request:
+    paths:
+      - 'wordpress-plugin/deploy-muplugin.py'
+      - 'wordpress-plugin/deploy_known_hosts'
+      - '.github/workflows/deploy-gate.yml'
+      - '.github/workflows/deploy-access-check.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  list:
+    name: List target folders
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: List folders (read-only)
+        env:
+          HOSTING_SSH_KEY: ${{ secrets.HOSTING_SSH_KEY }}
+          HOSTING_SSH_HOST: ${{ secrets.HOSTING_SSH_HOST }}
+          HOSTING_SSH_PORT: ${{ secrets.HOSTING_SSH_PORT }}
+          HOSTING_SSH_USER: ${{ secrets.HOSTING_SSH_USER }}
+        run: python3 wordpress-plugin/deploy-muplugin.py --list
