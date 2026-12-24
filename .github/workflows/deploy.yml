@@ -6,7 +6,11 @@ on:
   workflow_dispatch:
 
 jobs:
+  signin-test:
+    uses: ./.github/workflows/tests.yml
+
   deploy:
+    needs: signin-test
     runs-on: ubuntu-latest
     environment: production
 
@@ -63,3 +67,6 @@ jobs:
             "pm2 describe paisabot-auth | grep -iE 'status|restarts|uptime' || true; echo '--- pm2 logs ---'; pm2 logs paisabot-auth --lines 40 --nostream 2>/dev/null || true; echo '--- error log ---'; tail -40 /var/log/paisabot/auth-error.log 2>/dev/null || true" || true
           rm -f /tmp/deploy_key
           exit 1
+
+      - name: Sign-in check on the live service
+        run: node scripts/check-live-signin.js

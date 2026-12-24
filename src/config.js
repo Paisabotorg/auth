@@ -32,6 +32,16 @@ export function langToOrigin(lang) {
     : `https://${sub}.paisabot.com`
 }
 
+// Hostnames that ARE language editions. Markets, Stock analysis and the rest are not.
+const LANG_SITE_HOSTS = new Set([
+  'paisabot.com',
+  ...Object.values(LANG_SUBDOMAIN).map(s => `${s}.paisabot.com`),
+])
+
+export function isLanguageSite(url) {
+  try { return LANG_SITE_HOSTS.has(new URL(url).hostname) } catch { return false }
+}
+
 const ALLOWED_ORIGINS = [
   'https://paisabot.com',
   'https://www.paisabot.com',
