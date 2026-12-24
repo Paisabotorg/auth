@@ -153,4 +153,22 @@ test('never sends a reader to another site', opts, async () => {
   assert.equal((await r.signIn('https://paisabot.com.evil.test/', `${run}-x`)).to, 'https://paisabot.com')
 })
 
+test('the sign-in page and the paywall say the same about guests', opts, async () => {
+  const { default: config } = await import('../src/config.js')
+  const page = pages[1], was = config.readingPolicy
+  const r = reader(); r.jar.pb_lang = 'hi'
+  await r.go(`/guest?return=${encodeURIComponent(page)}`)
+  const seen = async p => {
+    config.readingPolicy = p
+    const me = JSON.parse((await r.go('/me/check')).html)
+    const re = JSON.parse((await r.go('/refresh', { method: 'POST' })).html)
+    const text = (await reader().go('/login')).html
+    return [!!me.limited, !!re.limited, !!me.open, /Guests can read everything/.test(text), /same number of free stories/.test(text)]
+  }
+  assert.deepEqual(await seen('guests-unlimited'), [false, false, false, true, false])
+  assert.deepEqual(await seen('guests-limited'), [true, true, false, false, true])
+  assert.deepEqual(await seen('open'), [false, false, true, false, false])
+  config.readingPolicy = was
+})
+
 if (DB) test.after(() => stop())

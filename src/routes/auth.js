@@ -390,7 +390,7 @@ router.post('/refresh', async (req, res, next) => {
 
     const user = await redeemRefreshToken(req, res)
     if (!user) return res.status(401).json({ error: 'Invalid session' })
-    res.json({ ok: true })
+    res.json({ ok: true, limited: user.role === 'guest' && config.readingPolicy === 'guests-limited' })
   } catch (err) {
     next(err)
   }

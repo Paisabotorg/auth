@@ -1,3 +1,12 @@
+import config from '../config.js'
+
+// What the page promises guests must match the paywall (PB_READING_POLICY in config.js).
+const GUESTS = {
+  'guests-unlimited': 'Guests can read everything. An account',
+  'guests-limited':   'Guests get the same number of free stories a day as readers who are not signed in. A Google account has no limit. It also',
+  'open':             'Everyone can read everything. An account',
+}
+
 // Branded sign-in chooser rendered by GET /login for truly anonymous visitors.
 // Pure HTML + CSS (no script) so it needs nothing from the CSP beyond styles.
 
@@ -110,7 +119,7 @@ footer{padding:18px;text-align:center;font-size:11px;color:var(--fg-muted)}
 
     <span class="switch">Different account? <a href="${switchHref}">Sign in with another Google account</a></span>
 
-    <p class="fine">Guests can read everything — an account keeps your language and watchlists in sync across devices. By continuing you accept our <a href="https://paisabot.com/terms">Terms</a> and <a href="https://paisabot.com/privacy">Privacy&nbsp;Policy</a>.</p>
+    <p class="fine">${GUESTS[config.readingPolicy]} keeps your language and watchlists in sync across devices. By continuing you accept our <a href="https://paisabot.com/terms">Terms</a> and <a href="https://paisabot.com/privacy">Privacy&nbsp;Policy</a>.</p>
   </div>
 </main>
 
