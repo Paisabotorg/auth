@@ -1,6 +1,6 @@
 import { Router }     from 'express'
 import { randomBytes } from 'crypto'
-import config, { isSafeReturn, LANG_SUBDOMAIN } from '../config.js'
+import config, { isSafeReturn, isLanguageSite, LANG_SUBDOMAIN } from '../config.js'
 import { generatePkce, getAuthUrl, exchangeCode, getUserInfo } from '../lib/google.js'
 import { signSessionToken, verifySessionToken, hashToken } from '../lib/jwt.js'
 import { renderLoginPage } from './loginPage.js'
@@ -55,6 +55,16 @@ function setSessionCookies(res, sessionToken, refreshToken, lang) {
   }
 }
 
+// The page the reader came from, kept for the ten minutes a Google sign-in may
+// take. The state store is lost when the service restarts and a cancelled
+// sign-in comes back without a page; the reader must still get back to theirs.
+const RETURN_COOKIE_OPTS = { httpOnly: true, secure: config.cookie.secure, sameSite: 'lax', path: '/' }
+
+function retryUrl(error, returnUrl) {
+  const back = isSafeReturn(returnUrl) ? `&return=${encodeURIComponent(returnUrl)}` : ''
+  return `/login?error=${encodeURIComponent(error)}${back}`
+}
+
 function clearAllCookies(res) {
   for (const name of ['pb_session', 'pb_refresh', 'pb_lang']) {
     res.clearCookie(name, { domain: config.cookie.domain, path: '/' })
@@ -97,9 +107,10 @@ export async function adoptDeviceLang(req, user) {
 }
 
 // Where to send a signed-in reader: the language picker only if neither the
-// account nor the device has a language yet.
+// account nor the device has a language yet, and only on the way to a news
+// edition. Markets and Stock analysis have one language, so they open at once.
 function nextStep(returnUrl, user) {
-  if (!user.lang) return `/language?return=${encodeURIComponent(returnUrl)}`
+  if (!user.lang && isLanguageSite(returnUrl)) return `/language?return=${encodeURIComponent(returnUrl)}`
   return returnUrl
 }
 
@@ -279,12 +290,14 @@ router.get('/login/google', async (req, res) => {
   const state = randomBytes(16).toString('hex')
   stateStore.set(state, { return: returnUrl, verifier, expires: Date.now() + 10 * 60 * 1000 })
 
+  res.cookie('pb_return', returnUrl, { ...RETURN_COOKIE_OPTS, maxAge: 10 * 60 * 1000 })
   res.redirect(getAuthUrl(state, challenge, { selectAccount: req.query.switch === '1' }))
 })
 
 // ── GET /callback/google ──────────────────────────────────────────────────────
 
 router.get('/callback/google', async (req, res, next) => {
+  let returnUrl = req.cookies?.pb_return
   try {
     const { code, state, error } = req.query
     const ip = req.ip
@@ -293,18 +306,18 @@ router.get('/callback/google', async (req, res, next) => {
     const ok = await checkRateLimit(`rl:callback:${ip}`, 20, 300)
     if (!ok) return res.status(429).json({ error: 'Too many requests' })
 
-    if (error) return res.redirect(`/login?error=${encodeURIComponent(error === 'access_denied' ? 'access_denied' : 'signin_failed')}`)
+    if (error) return res.redirect(retryUrl(error === 'access_denied' ? 'access_denied' : 'signin_failed', returnUrl))
     if (!code || !state) return res.status(400).json({ error: 'Missing code or state' })
 
     const stateData = stateStore.get(state)
-    if (!stateData) return res.redirect('/login?error=invalid_state')
+    if (!stateData) return res.redirect(retryUrl('invalid_state', returnUrl))
     stateStore.delete(state)
 
-    const returnUrl = isSafeReturn(stateData.return) ? stateData.return : config.defaultRedirect
+    returnUrl = isSafeReturn(stateData.return) ? stateData.return : config.defaultRedirect
 
     const tokens  = await exchangeCode(code, stateData.verifier)
     const profile = await getUserInfo(tokens.access_token)
-    if (!profile.email) return res.redirect(`/login?error=no_email&return=${encodeURIComponent(returnUrl)}`)
+    if (!profile.email) return res.redirect(retryUrl('no_email', returnUrl))
 
     // Upsert user: find by Google sub (most common path) then by email, else create.
     let userId
@@ -355,12 +368,12 @@ router.get('/callback/google', async (req, res, next) => {
     const refreshToken = await createSession(userId, ua, ip, config.jwt.refreshTtlDays)
     setSessionCookies(res, buildSessionToken(fullUser), refreshToken, fullUser.lang)
 
-    // Language picker only if neither the account nor the device has one.
+    res.clearCookie('pb_return', RETURN_COOKIE_OPTS)
     res.redirect(nextStep(returnUrl, fullUser))
   } catch (err) {
     // Log the real cause, show the visitor a retry instead of a bare 500.
     console.error('[callback/google] sign-in failed:', err?.message || err)
-    res.redirect('/login?error=signin_failed')
+    res.redirect(retryUrl('signin_failed', returnUrl))
   }
 })
 

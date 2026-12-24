@@ -2,7 +2,7 @@ import { Router } from 'express'
 import { verifySessionToken } from '../lib/jwt.js'
 import { redeemRefreshToken, tokenFor } from './auth.js'
 import { query } from '../lib/db.js'
-import config, { isSafeReturn, langToOrigin, LANG_SUBDOMAIN } from '../config.js'
+import config, { isSafeReturn, langToOrigin, LANG_SUBDOMAIN, isLanguageSite } from '../config.js'
 
 const router = Router()
 
@@ -25,12 +25,6 @@ const LANG_COOKIE_OPTS = {
   maxAge:   config.jwt.refreshTtlDays * 24 * 60 * 60 * 1000,
 }
 
-// Hostnames that ARE language editions (only these get cross-lang rerouting)
-const LANG_SITE_HOSTS = new Set([
-  'paisabot.com',
-  ...Object.values(LANG_SUBDOMAIN).map(s => `${s}.paisabot.com`),
-])
-
 // Resolve where to redirect after lang selection.
 // Language-edition sites reroute to the chosen lang's edition; every other
 // property (markets, analyse, …) returns the user exactly where they were —
@@ -42,7 +36,7 @@ function resolveRedirect(returnUrl, lang) {
   try {
     const url = new URL(returnUrl)
     // Non-language property (markets, analyse, api…) — go straight back.
-    if (!LANG_SITE_HOSTS.has(url.hostname)) return returnUrl
+    if (!isLanguageSite(returnUrl)) return returnUrl
     // Already on the chosen lang's edition — go straight back to the story.
     // (www.paisabot.com and paisabot.com are the same English edition; before
     // 15 Dec choosing English on www dropped the reader on the home page.)
