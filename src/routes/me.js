@@ -108,6 +108,9 @@ router.delete('/', requireAuth, async (req, res, next) => {
   }
 })
 
+// Guests share the free daily stories when the setting says so.
+export const isLimited = role => role === 'guest' && config.readingPolicy === 'guests-limited'
+
 // ── GET /me/check — fast unauthenticated cookie check (no DB hit) ─────────────
 
 // Used by the WP gate on every article view. `refreshable` tells the caller a
@@ -116,11 +119,12 @@ router.delete('/', requireAuth, async (req, res, next) => {
 router.get('/check', (req, res) => {
   res.set('Cache-Control', 'private, no-store')
   const refreshable = !!req.cookies?.pb_refresh
+  if (config.readingPolicy === 'open') return res.json({ authenticated: !!verifySessionToken(req.cookies?.pb_session), refreshable, open: true })
   const token = req.cookies?.pb_session
   if (!token) return res.json({ authenticated: false, refreshable })
   const payload = verifySessionToken(token)
   if (!payload) return res.json({ authenticated: false, refreshable })
-  res.json({ authenticated: true, sub: payload.sub, role: payload.role, lang: payload.lang })
+  res.json({ authenticated: true, sub: payload.sub, role: payload.role, lang: payload.lang, limited: isLimited(payload.role) })
 })
 
 export default router

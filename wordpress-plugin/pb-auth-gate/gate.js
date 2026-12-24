@@ -13,6 +13,8 @@
  *   1. GET /me/check says authenticated?        → reader is signed in, no gate.
  *   2. Refresh token present and POST /refresh succeeds? → renewed, no gate.
  *   3. Auth service unreachable?                 → fail open (no gate).
+ *      A guest is treated as signed out when the service says guests are limited (PB_READING_POLICY),
+ *      and nobody is gated when it says reading is open.
  *   4. Metered: more than freeReads different articles today (IST)? / immediate mode → show gate.
  */
 (function () {
@@ -78,6 +80,13 @@
     document.documentElement.classList.add('pb-signed-in');
   }
 
+  // Already a guest: "Continue as guest" would lead straight back to this wall.
+  function limitedGuest() {
+    var b = root.querySelector('.pb-btn-guest');
+    if (b) b.style.display = 'none';
+    decideGate();
+  }
+
   function trapFocus(el) {
     var focusable = el.querySelectorAll('a[href], button, input, [tabindex]:not([tabindex="-1"])');
     if (!focusable.length) return;
@@ -104,10 +113,12 @@
   call('/me/check')
     .then(function (r) { return r.ok ? r.json() : { authenticated: false }; })
     .then(function (s) {
-      if (s && s.authenticated) return signedIn();
+      if (s && s.open) { if (spinner) spinner.style.display = 'none'; return; }
+      if (s && s.authenticated) return s.limited ? limitedGuest() : signedIn();
       if (!s || !s.refreshable) return decideGate();
       return call('/refresh', 'POST').then(function (r) {
-        if (r.ok) signedIn(); else decideGate();
+        if (!r.ok) return decideGate();
+        return r.json().then(function (j) { if (j && j.limited) limitedGuest(); else signedIn(); });
       });
     })
     .catch(function () {

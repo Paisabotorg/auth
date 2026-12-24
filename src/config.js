@@ -76,7 +76,19 @@ export function isSafeReturn(url) {
   }
 }
 
+// What a reader may read (QA round 3, Q14). One setting for the paywall and the wording:
+//   guests-unlimited  guests read everything; readers who are not signed in get the free daily stories
+//   guests-limited    guests get the same free daily stories as readers who are not signed in
+//   open              no paywall for anyone
+const READING_POLICIES = ['guests-unlimited', 'guests-limited', 'open']
+const readingPolicy = process.env.PB_READING_POLICY || 'guests-unlimited'
+if (!READING_POLICIES.includes(readingPolicy)) {
+  throw new Error(`PB_READING_POLICY must be one of: ${READING_POLICIES.join(', ')}`)
+}
+
 export default {
+  readingPolicy,
+
   port: parseInt(process.env.PORT || '3100', 10),
   nodeEnv: process.env.NODE_ENV || 'development',
 

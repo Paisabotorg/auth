@@ -129,3 +129,12 @@ Discover chat id: message the bot, then
 | `column ... does not exist` in logs | a migration didn't run on the right DB (auth vs cms) |
 | Google login fails | redirect URI `https://auth.paisabot.com/callback/google` missing in Google Console |
 | Variant API hangs/500 | `CMS_DATABASE_URL` unset or `paisabot_auth` lacks SELECT on `generated_posts` |
+
+## Who can read what (`PB_READING_POLICY` in `.env`)
+
+- `guests-unlimited` (default): guests read everything, signed-out readers get the free daily stories.
+- `guests-limited`: guests get the same free daily stories as signed-out readers.
+- `open`: no paywall.
+
+The paywall and the sentence on the sign-in page both follow it. After a change:
+`pm2 restart paisabot-auth --update-env`. No WordPress deploy is needed.
