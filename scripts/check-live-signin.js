@@ -28,6 +28,7 @@ await check('Google button', async () => {
 await check('Markets asks for sign-in and keeps the page', async () => {
   const r = await get('https://markets.paisabot.com/?tab=global')
   const to = r.headers.get('location') || ''
+  if (r.status === 403) return console.log('  ?  Markets: the hosting refuses this machine (it refuses GitHub), so not checked from here')
   if (r.status !== 200 && !(to.startsWith(`${AUTH}/login?return=`) && decodeURIComponent(to).includes('?tab=global'))) return `HTTP ${r.status} ${to}`
 })
 process.exit(bad ? 1 : 0)
